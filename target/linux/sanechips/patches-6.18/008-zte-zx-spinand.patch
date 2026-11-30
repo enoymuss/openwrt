@@ -2,7 +2,8 @@ From: Navid Ghahremani <ghahramani.navid@gmail.com>
 Subject: [PATCH] mtd: devices: add the ZTE ZX279128S SPI-NAND controller
 
 Add an MTD driver for the SPI flash controller of the ZX279128S with
-the HeYangTek HYF1GQ4UDACAE SPI-NAND of the ZTE ZXHN H3600.  Like the
+the HeYangTek HYF1GQ4UDACAE (128 MiB) or HYF4GQ4UAACBE (512 MiB, read-only
+until verified) SPI-NAND of the ZTE ZXHN H3600.  Like the
 bootloader, it skips bad blocks and exposes a logical address space,
 and it supports reading, writing and erasing including the OOB area.
 
@@ -34,14 +35,15 @@ Signed-off-by: Navid Ghahremani <ghahramani.navid@gmail.com>
  CFLAGS_docg3.o			+= -I$(src)
 --- /dev/null
 +++ b/drivers/mtd/devices/zx279128s-spinand.c
-@@ -0,0 +1,1052 @@
+@@ -0,0 +1,1228 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * MTD driver for the SPI NAND flash controller (SPIFC)
 + * integrated into the ZTE / Sanechips ZX279128S SoC.
 + *
-+ * The attached flash is SPI NAND (HY HYF1GQ4UDACAE, 128 MiB,
-+ * manufacturer ID 0xc9, device ID 0x21).
++ * Supported flash (HeYangTek SPI NAND, manufacturer ID 0xc9):
++ *   - HYF1GQ4UDACAE, 128 MiB, device ID 0x21 (2K page, 64 B OOB, 128K block)
++ *   - HYF4GQ4UAACBE, 512 MiB, device ID 0xd4 (4K page, 256 B OOB, 256K block)
 + */
 +
 +#include <linux/delay.h>
@@ -52,6 +54,7 @@ Signed-off-by: Navid Ghahremani <ghahramani.navid@gmail.com>
 +#include <linux/of.h>
 +#include <linux/platform_device.h>
 +#include <linux/bitmap.h>
++#include <linux/string.h>
 +
 +#define SPIFC_TRIGGER		0x04
 +#define SPIFC_ACK		0x08
@@ -99,29 +102,55 @@ Signed-off-by: Navid Ghahremani <ghahramani.navid@gmail.com>
 +#define SPINAND_FMT1_PROG_LOAD		0x20
 +
 +#define SPINAND_MANUFACTURER_ID		0xc9
-+#define SPINAND_DEVICE_ID		0x21
 +
-+#define SPINAND_PAGE_SIZE		2048
-+#define SPINAND_OOB_SIZE		64
-+#define SPINAND_PAGES_PER_BLOCK		64
-+#define SPINAND_ERASE_SIZE		(128 * 1024)
-+#define SPINAND_TOTAL_BLOCKS		1024
-+#define SPINAND_TOTAL_PAGES		(SPINAND_TOTAL_BLOCKS * SPINAND_PAGES_PER_BLOCK)
-+#define SPINAND_TOTAL_SIZE		(128 * 1024 * 1024)
++/* Largest supported geometry, used to size static buffers */
++#define SPINAND_MAX_PAGE_SIZE		4096
++#define SPINAND_MAX_OOB_SIZE		256
++#define SPINAND_MAX_BLOCKS		2048
++
++/*
++ * The 4 Gbit part was registered read-only until the flash layout of the
++ * boards that carry it was verified.  Write and erase are limited to the
++ * windows in zx_spinand_chips[].  Set to 0 to make it read-only again.
++ */
++#define ZX_SPINAND_4G_ALLOW_WRITE	1
 +
 +#define SPIFC_POLL_ITERATIONS		20000
 +#define SPINAND_OIP_POLL_ITERATIONS	2000
 +#define SPINAND_OIP_POLL_DELAY_US	50
 +
++struct zx_spinand_chip {
++	u8 device_id;
++	const char *name;
++	u32 page_size;
++	u32 oob_size;
++	u32 pages_per_block;
++	u32 blocks;
++	u32 ecc_strength;
++	bool writeable;
++	/* Logical byte ranges (start, end) that may be written or erased */
++	u32 win[2][2];
++	/* JFFS2 cleanmarkers are emulated, see zx_spinand_emulate_cm() */
++	bool emulate_cm;
++	const struct mtd_ooblayout_ops *ooblayout;
++};
++
 +struct zx_spinand {
 +	void __iomem *base;
++	const struct zx_spinand_chip *chip;
++	u32 page_size;
++	u32 oob_size;
++	u32 ppb;		/* pages per block */
++	u32 nblocks;
 +	struct mtd_info mtd;
 +	struct mutex lock;
 +	u8 *pagebuf;
 +	u8 *writebuf;
 +	u8 *oobbuf;
-+	unsigned long bad_blocks[BITS_TO_LONGS(SPINAND_TOTAL_BLOCKS)];
++	unsigned long bad_blocks[BITS_TO_LONGS(SPINAND_MAX_BLOCKS)];
 +	u32 good_blocks;
++	u8 cm[16];		/* JFFS2 cleanmarker (OOB free bytes) */
++	u32 cm_len;
 +};
 +
 +static void zx_spinand_uboot_ack(struct zx_spinand *sn)
@@ -337,7 +366,7 @@ Signed-off-by: Navid Ghahremani <ghahramani.navid@gmail.com>
 +	writel(SPINAND_FMT0_PAGE_CACHE, sn->base + SPIFC_FMT0);
 +	writel(SPINAND_FMT1_PAGE_CACHE, sn->base + SPIFC_FMT1);
 +	writel(3, sn->base + SPIFC_LEN);
-+	writel(SPINAND_PAGE_SIZE, sn->base + SPIFC_ADDR);
++	writel(sn->page_size, sn->base + SPIFC_ADDR);
 +	zx_spinand_ack_and_trigger(sn);
 +
 +	ret = zx_spinand_drain_fifo(sn, &word, 1);
@@ -356,7 +385,7 @@ Signed-off-by: Navid Ghahremani <ghahramani.navid@gmail.com>
 + */
 +static bool zx_spinand_is_block_bad(struct zx_spinand *sn, u32 block)
 +{
-+	u32 page = block * SPINAND_PAGES_PER_BLOCK;
++	u32 page = block * sn->ppb;
 +	int i;
 +
 +	for (i = 0; i < 2; i++) {
@@ -372,15 +401,15 @@ Signed-off-by: Navid Ghahremani <ghahramani.navid@gmail.com>
 +
 +static u32 zx_spinand_map_page(struct zx_spinand *sn, u32 lpage)
 +{
-+	u32 lblock = lpage / SPINAND_PAGES_PER_BLOCK;
-+	u32 poff = lpage % SPINAND_PAGES_PER_BLOCK;
++	u32 lblock = lpage / sn->ppb;
++	u32 poff = lpage % sn->ppb;
 +	u32 pblock = 0;
 +	u32 good = 0;
 +
-+	while (pblock < SPINAND_TOTAL_BLOCKS) {
++	while (pblock < sn->nblocks) {
 +		if (!test_bit(pblock, sn->bad_blocks)) {
 +			if (good == lblock)
-+				return pblock * SPINAND_PAGES_PER_BLOCK + poff;
++				return pblock * sn->ppb + poff;
 +			good++;
 +		}
 +		pblock++;
@@ -423,12 +452,12 @@ Signed-off-by: Navid Ghahremani <ghahramani.navid@gmail.com>
 +	writel(SPINAND_OP_READ_FROM_CACHE, sn->base + SPIFC_OPCODE);
 +	writel(SPINAND_FMT0_PAGE_CACHE, sn->base + SPIFC_FMT0);
 +	writel(SPINAND_FMT1_PAGE_CACHE, sn->base + SPIFC_FMT1);
-+	writel(SPINAND_PAGE_SIZE - 1, sn->base + SPIFC_LEN);
++	writel(sn->page_size - 1, sn->base + SPIFC_LEN);
 +	writel(0, sn->base + SPIFC_ADDR);
 +	zx_spinand_ack_and_trigger(sn);
 +
 +	/* Drain FIFO while transfer is running */
-+	ret = zx_spinand_drain_fifo(sn, (u32 *)sn->pagebuf, SPINAND_PAGE_SIZE / 4);
++	ret = zx_spinand_drain_fifo(sn, (u32 *)sn->pagebuf, sn->page_size / 4);
 +	if (ret)
 +		return ret;
 +
@@ -454,14 +483,14 @@ Signed-off-by: Navid Ghahremani <ghahramani.navid@gmail.com>
 +	writel(SPINAND_OP_PROGRAM_LOAD, sn->base + SPIFC_OPCODE);
 +	writel(SPINAND_FMT0_PROG_LOAD, sn->base + SPIFC_FMT0);
 +	writel(SPINAND_FMT1_PROG_LOAD, sn->base + SPIFC_FMT1);
-+	writel(SPINAND_PAGE_SIZE - 1, sn->base + SPIFC_LEN);
++	writel(sn->page_size - 1, sn->base + SPIFC_LEN);
 +	writel(0, sn->base + SPIFC_ADDR);
 +
 +	/* Configure XFER_CFG and BURST before writing data to FIFO */
 +	writel(readl(sn->base + SPIFC_XFER_CFG) | 0x1c440, sn->base + SPIFC_XFER_CFG);
 +	writel(0x3f, sn->base + SPIFC_BURST);
 +
-+	ret = zx_spinand_feed_fifo(sn, src, SPINAND_PAGE_SIZE / 4);
++	ret = zx_spinand_feed_fifo(sn, src, sn->page_size / 4);
 +	if (ret) {
 +		zx_spinand_uboot_ack(sn);
 +		return ret;
@@ -511,7 +540,7 @@ Signed-off-by: Navid Ghahremani <ghahramani.navid@gmail.com>
 +
 +static int zx_spinand_erase_block(struct zx_spinand *sn, u32 pblock)
 +{
-+	u32 phys_page = pblock * SPINAND_PAGES_PER_BLOCK;
++	u32 phys_page = pblock * sn->ppb;
 +	u8 status;
 +	int ret;
 +
@@ -545,7 +574,7 @@ Signed-off-by: Navid Ghahremani <ghahramani.navid@gmail.com>
 +		return ret;
 +	if (status & SPINAND_STATUS_E_FAIL) {
 +		pr_err("zx_spinand: erase block %u (phys %u) failed (status 0x%02x)\n",
-+		       pblock, phys_page / SPINAND_PAGES_PER_BLOCK, status);
++		       pblock, phys_page / sn->ppb, status);
 +		return -EIO;
 +	}
 +
@@ -594,6 +623,117 @@ Signed-off-by: Navid Ghahremani <ghahramani.navid@gmail.com>
 +	.free = hyf1gq4_ooblayout_free,
 +};
 +
++/*
++ * HYF4GQ4UAACBE: the 256 byte spare area is split in eight 32 byte sections,
++ * one per 512 byte sector: 8 bytes of user meta data followed by 24 bytes of
++ * ECC.  Meta bytes 0-3 are not protected by the on-die ECC, bytes 4-7 are.
++ * As with the 1 Gbit part only the unprotected bytes are offered as free
++ * (byte 0 of section 0 is the bad block marker).
++ */
++static int hyf4gq4_ooblayout_ecc(struct mtd_info *mtd, int section,
++				 struct mtd_oob_region *region)
++{
++	if (section > 7)
++		return -ERANGE;
++
++	region->offset = (32 * section) + 4;
++	region->length = 28;
++	return 0;
++}
++
++static int hyf4gq4_ooblayout_free(struct mtd_info *mtd, int section,
++				  struct mtd_oob_region *region)
++{
++	if (section > 7)
++		return -ERANGE;
++
++	if (section) {
++		region->offset = 32 * section;
++		region->length = 4;
++	} else {
++		region->offset = 1;
++		region->length = 3;
++	}
++	return 0;
++}
++
++static const struct mtd_ooblayout_ops hyf4gq4_ooblayout = {
++	.ecc = hyf4gq4_ooblayout_ecc,
++	.free = hyf4gq4_ooblayout_free,
++};
++
++static const struct zx_spinand_chip zx_spinand_chips[] = {
++	{
++		.device_id = 0x21,
++		.name = "HYF1GQ4UDACAE",
++		.page_size = 2048,
++		.oob_size = 64,
++		.pages_per_block = 64,
++		.blocks = 1024,
++		.ecc_strength = 4,
++		.writeable = true,
++		/* slot 0: kernel, rootfs and trailer */
++		.win = { { 0x00700000, 0x02200000 } },
++		.ooblayout = &hyf1gq4_ooblayout,
++	},
++	{
++		.device_id = 0xd4,
++		.name = "HYF4GQ4UAACBE",
++		.page_size = 4096,
++		.oob_size = 256,
++		.pages_per_block = 64,
++		.blocks = 2048,
++		.ecc_strength = 14,
++		.writeable = ZX_SPINAND_4G_ALLOW_WRITE,
++		/*
++		 * Slot 0 (kernel1 0xd00000, rootfs 0x1080000, trailer
++		 * 0x2600000, logical), and a 2 MiB scratch area in the unused
++		 * part of the flash for testing writes.
++		 */
++		.win = { { 0x00d00000, 0x02640000 },
++			 { 0x10000000, 0x10200000 } },
++		.emulate_cm = true,
++		.ooblayout = &hyf4gq4_ooblayout,
++	},
++};
++
++static bool zx_spinand_in_window(const struct zx_spinand_chip *chip,
++				 u64 start, u64 len)
++{
++	int i;
++
++	for (i = 0; i < 2; i++)
++		if (chip->win[i][1] && start >= chip->win[i][0] &&
++		    start + len <= chip->win[i][1])
++			return true;
++	return false;
++}
++
++/*
++ * JFFS2 programs its cleanmarker into the OOB of an erased block's first page
++ * and writes the first data into the same page later.  On the 4 Gbit part
++ * the second program leaves the page uncorrectable, so the cleanmarker alone
++ * is not programmed: zx_spinand_mtd_write_oob() remembers it and
++ * zx_spinand_mtd_read_oob() reports it for a block whose first page is still
++ * erased, which is what a programmed cleanmarker would mean.
++ */
++static void zx_spinand_emulate_cm(struct zx_spinand *sn, struct mtd_info *mtd,
++				  u32 page)
++{
++	u8 free[sizeof(sn->cm)];
++	u8 ecc;
++
++	if (mtd_ooblayout_get_databytes(mtd, free, sn->oobbuf, 0, sn->cm_len))
++		return;
++	if (memchr_inv(free, 0xff, sn->cm_len))
++		return;
++	if (zx_spinand_read_page(sn, page, &ecc) || ecc)
++		return;
++	if (memchr_inv(sn->pagebuf, 0xff, sn->page_size))
++		return;
++	mtd_ooblayout_set_databytes(mtd, sn->cm, sn->oobbuf, 0, sn->cm_len);
++}
++
 +static int zx_spinand_read_oob_raw(struct zx_spinand *sn, u32 page, u8 *oobbuf)
 +{
 +	u32 phys_page = zx_spinand_map_page(sn, page);
@@ -617,16 +757,16 @@ Signed-off-by: Navid Ghahremani <ghahramani.navid@gmail.com>
 +	if (ret)
 +		return ret;
 +
-+	/* Step 2: Read from Cache starting at column SPINAND_PAGE_SIZE (2048) */
++	/* Step 2: Read from Cache starting at column sn->page_size (2048) */
 +	zx_spinand_uboot_ack(sn);
 +	writel(SPINAND_OP_READ_FROM_CACHE, sn->base + SPIFC_OPCODE);
 +	writel(SPINAND_FMT0_PAGE_CACHE, sn->base + SPIFC_FMT0);
 +	writel(SPINAND_FMT1_PAGE_CACHE, sn->base + SPIFC_FMT1);
-+	writel(SPINAND_OOB_SIZE - 1, sn->base + SPIFC_LEN);
-+	writel(SPINAND_PAGE_SIZE, sn->base + SPIFC_ADDR);
++	writel(sn->oob_size - 1, sn->base + SPIFC_LEN);
++	writel(sn->page_size, sn->base + SPIFC_ADDR);
 +	zx_spinand_ack_and_trigger(sn);
 +
-+	ret = zx_spinand_drain_fifo(sn, (u32 *)oobbuf, SPINAND_OOB_SIZE / 4);
++	ret = zx_spinand_drain_fifo(sn, (u32 *)oobbuf, sn->oob_size / 4);
 +	if (ret)
 +		return ret;
 +
@@ -647,18 +787,18 @@ Signed-off-by: Navid Ghahremani <ghahramani.navid@gmail.com>
 +	if (ret)
 +		return ret;
 +
-+	/* Step 2: Program Load (op 0x02, column SPINAND_PAGE_SIZE = 2048) */
++	/* Step 2: Program Load (op 0x02, column sn->page_size = 2048) */
 +	zx_spinand_uboot_ack(sn);
 +	writel(SPINAND_OP_PROGRAM_LOAD, sn->base + SPIFC_OPCODE);
 +	writel(SPINAND_FMT0_PROG_LOAD, sn->base + SPIFC_FMT0);
 +	writel(SPINAND_FMT1_PROG_LOAD, sn->base + SPIFC_FMT1);
-+	writel(SPINAND_OOB_SIZE - 1, sn->base + SPIFC_LEN);
-+	writel(SPINAND_PAGE_SIZE, sn->base + SPIFC_ADDR);
++	writel(sn->oob_size - 1, sn->base + SPIFC_LEN);
++	writel(sn->page_size, sn->base + SPIFC_ADDR);
 +
 +	writel(readl(sn->base + SPIFC_XFER_CFG) | 0x1c440, sn->base + SPIFC_XFER_CFG);
 +	writel(0x3f, sn->base + SPIFC_BURST);
 +
-+	ret = zx_spinand_feed_fifo(sn, src, SPINAND_OOB_SIZE / 4);
++	ret = zx_spinand_feed_fifo(sn, src, sn->oob_size / 4);
 +	if (ret) {
 +		zx_spinand_uboot_ack(sn);
 +		return ret;
@@ -730,9 +870,9 @@ Signed-off-by: Navid Ghahremani <ghahramani.navid@gmail.com>
 +		u32 addr = (u32)from;
 +
 +		while (len > 0) {
-+			u32 page = addr / SPINAND_PAGE_SIZE;
-+			u32 page_off = addr % SPINAND_PAGE_SIZE;
-+			size_t chunk = min_t(size_t, SPINAND_PAGE_SIZE - page_off, len);
++			u32 page = addr / sn->page_size;
++			u32 page_off = addr % sn->page_size;
++			size_t chunk = min_t(size_t, sn->page_size - page_off, len);
 +
 +			ret = zx_spinand_read_page(sn, page, &ecc);
 +			if (ret)
@@ -765,16 +905,20 @@ Signed-off-by: Navid Ghahremani <ghahramani.navid@gmail.com>
 +	if (!ret && ops->oobbuf) {
 +		u8 *oobdst = ops->oobbuf;
 +		size_t ooblen = ops->ooblen;
-+		u32 page = (u32)from / SPINAND_PAGE_SIZE;
++		u32 page = (u32)from / sn->page_size;
 +		size_t oobavail = mtd_oobavail(mtd, ops);
 +		uint32_t ooboffs = ops->ooboffs;
 +
-+		while (ooblen > 0 && page < SPINAND_TOTAL_PAGES) {
++		while (ooblen > 0 && page < (sn->nblocks * sn->ppb)) {
 +			size_t toread = min_t(size_t, ooblen, oobavail - ooboffs);
 +
 +			ret = zx_spinand_read_oob_raw(sn, page, sn->oobbuf);
 +			if (ret)
 +				break;
++
++			if (sn->chip->emulate_cm && ops->mode == MTD_OPS_AUTO_OOB &&
++			    page % sn->ppb == 0)
++				zx_spinand_emulate_cm(sn, mtd, page);
 +
 +			if (ops->mode == MTD_OPS_AUTO_OOB) {
 +				ret = mtd_ooblayout_get_databytes(mtd, oobdst, sn->oobbuf,
@@ -812,11 +956,25 @@ Signed-off-by: Navid Ghahremani <ghahramani.navid@gmail.com>
 +	if (to < 0 || to >= mtd->size)
 +		return -EINVAL;
 +
-+	/* Safety boundary: protect bootloader (< 0x00700000) and Slot 1 (>= 0x02200000) */
-+	if (to < 0x00700000 || (to + ops->len) > 0x02200000) {
++	/* Safety boundary: only Slot 0 (and the scratch area) may be written */
++	if (!zx_spinand_in_window(sn->chip, to, ops->len)) {
 +		pr_err("zx_spinand: write outside Slot 0 (0x%llx - 0x%llx) rejected\n",
 +		       (u64)to, (u64)(to + ops->len));
 +		return -EPERM;
++	}
++
++	/* A JFFS2 cleanmarker alone is emulated, see zx_spinand_emulate_cm() */
++	if (sn->chip->emulate_cm && !ops->datbuf && ops->oobbuf &&
++	    ops->mode == MTD_OPS_AUTO_OOB && ops->ooboffs == 0 &&
++	    ops->ooblen >= 2 && ops->ooblen <= sizeof(sn->cm) &&
++	    ((u32)to / sn->page_size) % sn->ppb == 0 &&
++	    ops->oobbuf[0] == 0x85 && ops->oobbuf[1] == 0x19) {
++		mutex_lock(&sn->lock);
++		memcpy(sn->cm, ops->oobbuf, ops->ooblen);
++		sn->cm_len = ops->ooblen;
++		mutex_unlock(&sn->lock);
++		ops->oobretlen = ops->ooblen;
++		return 0;
 +	}
 +
 +	mutex_lock(&sn->lock);
@@ -828,20 +986,20 @@ Signed-off-by: Navid Ghahremani <ghahramani.navid@gmail.com>
 +		u32 addr = (u32)to;
 +
 +		while (len > 0) {
-+			u32 page = addr / SPINAND_PAGE_SIZE;
-+			u32 page_off = addr % SPINAND_PAGE_SIZE;
-+			size_t chunk = min_t(size_t, SPINAND_PAGE_SIZE - page_off, len);
++			u32 page = addr / sn->page_size;
++			u32 page_off = addr % sn->page_size;
++			size_t chunk = min_t(size_t, sn->page_size - page_off, len);
 +
 +			/*
 +			 * A page is programmed once per erase: merging into a
 +			 * programmed page would program it again and break its
 +			 * on-die ECC parity.
 +			 */
-+			if (page_off != 0 || chunk != SPINAND_PAGE_SIZE) {
++			if (page_off != 0 || chunk != sn->page_size) {
 +				ret = -EINVAL;
 +				break;
 +			}
-+			memcpy(sn->writebuf, src, SPINAND_PAGE_SIZE);
++			memcpy(sn->writebuf, src, sn->page_size);
 +			ret = zx_spinand_write_page(sn, page, sn->writebuf);
 +
 +			if (ret)
@@ -857,14 +1015,14 @@ Signed-off-by: Navid Ghahremani <ghahramani.navid@gmail.com>
 +	if (!ret && ops->oobbuf) {
 +		const u8 *oobsrc = ops->oobbuf;
 +		size_t ooblen = ops->ooblen;
-+		u32 page = (u32)to / SPINAND_PAGE_SIZE;
++		u32 page = (u32)to / sn->page_size;
 +		size_t oobavail = mtd_oobavail(mtd, ops);
 +		uint32_t ooboffs = ops->ooboffs;
 +
-+		while (ooblen > 0 && page < SPINAND_TOTAL_PAGES) {
++		while (ooblen > 0 && page < (sn->nblocks * sn->ppb)) {
 +			size_t towrite = min_t(size_t, ooblen, oobavail - ooboffs);
 +
-+			memset(sn->oobbuf, 0xff, SPINAND_OOB_SIZE);
++			memset(sn->oobbuf, 0xff, sn->oob_size);
 +			if (ops->mode == MTD_OPS_AUTO_OOB) {
 +				ret = mtd_ooblayout_set_databytes(mtd, oobsrc, sn->oobbuf,
 +								  ooboffs, towrite);
@@ -930,8 +1088,8 @@ Signed-off-by: Navid Ghahremani <ghahramani.navid@gmail.com>
 +	if (addr % mtd->erasesize || len % mtd->erasesize)
 +		return -EINVAL;
 +
-+	/* Safety boundary: protect bootloader (< 0x00700000) and Slot 1 (>= 0x02200000) */
-+	if (addr < 0x00700000 || (addr + len) > 0x02200000) {
++	/* Safety boundary: only Slot 0 (and the scratch area) may be erased */
++	if (!zx_spinand_in_window(sn->chip, addr, len)) {
 +		pr_err("zx_spinand: erase outside Slot 0 (0x%08x - 0x%08x) rejected\n",
 +		       addr, addr + len);
 +		return -EPERM;
@@ -939,9 +1097,9 @@ Signed-off-by: Navid Ghahremani <ghahramani.navid@gmail.com>
 +
 +	mutex_lock(&sn->lock);
 +	while (len > 0) {
-+		u32 lpage = addr / SPINAND_PAGE_SIZE;
++		u32 lpage = addr / sn->page_size;
 +		u32 phys_page = zx_spinand_map_page(sn, lpage);
-+		u32 pblock = phys_page / SPINAND_PAGES_PER_BLOCK;
++		u32 pblock = phys_page / sn->ppb;
 +
 +		ret = zx_spinand_erase_block(sn, pblock);
 +		if (ret) {
@@ -959,9 +1117,9 @@ Signed-off-by: Navid Ghahremani <ghahramani.navid@gmail.com>
 +static int zx_spinand_mtd_block_isbad(struct mtd_info *mtd, loff_t ofs)
 +{
 +	struct zx_spinand *sn = mtd->priv;
-+	u32 lblock = ofs / SPINAND_ERASE_SIZE;
++	u32 lblock = (u32)ofs / mtd->erasesize;
 +
-+	if (lblock >= SPINAND_TOTAL_BLOCKS)
++	if (lblock >= sn->nblocks)
 +		return -EINVAL;
 +	/*
 +	 * Offsets are logical: zx_spinand_map_page() already skips the bad
@@ -976,6 +1134,7 @@ Signed-off-by: Navid Ghahremani <ghahramani.navid@gmail.com>
 +	struct zx_spinand *sn;
 +	u8 maker, device;
 +	u32 reg24, b;
++	int i;
 +	int ret;
 +
 +	sn = devm_kzalloc(&pdev->dev, sizeof(*sn), GFP_KERNEL);
@@ -986,15 +1145,18 @@ Signed-off-by: Navid Ghahremani <ghahramani.navid@gmail.com>
 +	if (IS_ERR(sn->base))
 +		return PTR_ERR(sn->base);
 +
-+	sn->pagebuf = devm_kzalloc(&pdev->dev, SPINAND_PAGE_SIZE, GFP_KERNEL);
++	sn->pagebuf = devm_kzalloc(&pdev->dev, SPINAND_MAX_PAGE_SIZE, GFP_KERNEL);
 +	if (!sn->pagebuf)
 +		return -ENOMEM;
 +
-+	sn->writebuf = devm_kzalloc(&pdev->dev, SPINAND_PAGE_SIZE, GFP_KERNEL);
++	sn->writebuf = devm_kzalloc(&pdev->dev, SPINAND_MAX_PAGE_SIZE, GFP_KERNEL);
 +	if (!sn->writebuf)
 +		return -ENOMEM;
 +
-+	sn->oobbuf = devm_kzalloc(&pdev->dev, SPINAND_OOB_SIZE, GFP_KERNEL);
++	/* the 8 byte JFFS2 cleanmarker: magic, nodetype, totlen */
++	memcpy(sn->cm, "\x85\x19\x03\x20\x08\x00\x00\x00", 8);
++	sn->cm_len = 8;
++	sn->oobbuf = devm_kzalloc(&pdev->dev, SPINAND_MAX_OOB_SIZE, GFP_KERNEL);
 +	if (!sn->oobbuf)
 +		return -ENOMEM;
 +
@@ -1011,30 +1173,43 @@ Signed-off-by: Navid Ghahremani <ghahramani.navid@gmail.com>
 +	ret = zx_spinand_read_id(sn, &maker, &device);
 +	if (ret)
 +		return dev_err_probe(&pdev->dev, ret, "READID transaction failed\n");
-+	if (maker != SPINAND_MANUFACTURER_ID || device != SPINAND_DEVICE_ID)
++	if (maker == SPINAND_MANUFACTURER_ID) {
++		for (i = 0; i < ARRAY_SIZE(zx_spinand_chips); i++) {
++			if (zx_spinand_chips[i].device_id == device) {
++				sn->chip = &zx_spinand_chips[i];
++				break;
++			}
++		}
++	}
++	if (!sn->chip)
 +		return dev_err_probe(&pdev->dev, -ENODEV,
-+				      "unexpected SPI NAND ID %02x:%02x (expected %02x:%02x)\n",
-+				      maker, device, SPINAND_MANUFACTURER_ID, SPINAND_DEVICE_ID);
++				      "unsupported SPI NAND ID %02x:%02x (known: c9:21, c9:d4)\n",
++				      maker, device);
++
++	sn->page_size = sn->chip->page_size;
++	sn->oob_size = sn->chip->oob_size;
++	sn->ppb = sn->chip->pages_per_block;
++	sn->nblocks = sn->chip->blocks;
 +
 +	/* Identify bad blocks and build bad block map */
-+	bitmap_zero(sn->bad_blocks, SPINAND_TOTAL_BLOCKS);
-+	for (b = 0; b < SPINAND_TOTAL_BLOCKS; b++) {
++	bitmap_zero(sn->bad_blocks, sn->nblocks);
++	for (b = 0; b < sn->nblocks; b++) {
 +		if (zx_spinand_is_block_bad(sn, b)) {
 +			set_bit(b, sn->bad_blocks);
 +			dev_info(&pdev->dev, "Skipping bad block %u (0x%08x)\n",
-+				 b, b * SPINAND_ERASE_SIZE);
++				 b, b * sn->ppb * sn->page_size);
 +		}
 +	}
-+	sn->good_blocks = SPINAND_TOTAL_BLOCKS -
-+			  bitmap_weight(sn->bad_blocks, SPINAND_TOTAL_BLOCKS);
++	sn->good_blocks = sn->nblocks -
++			  bitmap_weight(sn->bad_blocks, sn->nblocks);
 +
 +	sn->mtd.name = "zx279128s-spinand";
 +	sn->mtd.type = MTD_NANDFLASH;
-+	sn->mtd.flags = MTD_CAP_NANDFLASH;
-+	sn->mtd.size = SPINAND_TOTAL_SIZE;
-+	sn->mtd.erasesize = SPINAND_ERASE_SIZE;
-+	sn->mtd.writesize = SPINAND_PAGE_SIZE;
-+	sn->mtd.oobsize = SPINAND_OOB_SIZE;
++	sn->mtd.flags = sn->chip->writeable ? MTD_CAP_NANDFLASH : 0;
++	sn->mtd.size = (u64)sn->nblocks * sn->ppb * sn->page_size;
++	sn->mtd.erasesize = sn->ppb * sn->page_size;
++	sn->mtd.writesize = sn->page_size;
++	sn->mtd.oobsize = sn->oob_size;
 +	sn->mtd.owner = THIS_MODULE;
 +	sn->mtd.priv = sn;
 +	sn->mtd._read = zx_spinand_mtd_read;
@@ -1043,11 +1218,11 @@ Signed-off-by: Navid Ghahremani <ghahramani.navid@gmail.com>
 +	sn->mtd._write_oob = zx_spinand_mtd_write_oob;
 +	sn->mtd._erase = zx_spinand_mtd_erase;
 +	sn->mtd._block_isbad = zx_spinand_mtd_block_isbad;
-+	mtd_set_ooblayout(&sn->mtd, &hyf1gq4_ooblayout);
++	mtd_set_ooblayout(&sn->mtd, sn->chip->ooblayout);
 +	sn->mtd.oobavail = mtd_ooblayout_count_freebytes(&sn->mtd);
-+	sn->mtd.ecc_strength = 4;
++	sn->mtd.ecc_strength = sn->chip->ecc_strength;
 +	sn->mtd.ecc_step_size = 512;
-+	sn->mtd.bitflip_threshold = 3;
++	sn->mtd.bitflip_threshold = (sn->chip->ecc_strength * 3) / 4;
 +	sn->mtd.dev.parent = &pdev->dev;
 +	mtd_set_of_node(&sn->mtd, pdev->dev.of_node);
 +
@@ -1056,8 +1231,10 @@ Signed-off-by: Navid Ghahremani <ghahramani.navid@gmail.com>
 +		return dev_err_probe(&pdev->dev, ret, "failed to register mtd device\n");
 +
 +	platform_set_drvdata(pdev, sn);
-+	dev_info(&pdev->dev, "ZX279128S SPI NAND registered (%llu MiB, id %02x:%02x, write/erase enabled)\n",
-+		 sn->mtd.size >> 20, maker, device);
++	dev_info(&pdev->dev, "ZX279128S SPI NAND %s registered (%llu MiB, %u+%u byte pages, %u KiB blocks, id %02x:%02x, %s)\n",
++		 sn->chip->name, sn->mtd.size >> 20, sn->page_size, sn->oob_size,
++		 sn->mtd.erasesize >> 10, maker, device,
++		 sn->chip->writeable ? "write/erase enabled" : "READ-ONLY");
 +
 +	return 0;
 +}
@@ -1086,4 +1263,5 @@ Signed-off-by: Navid Ghahremani <ghahramani.navid@gmail.com>
 +module_platform_driver(zx_spinand_driver);
 +
 +MODULE_LICENSE("GPL");
-+MODULE_DESCRIPTION("SPI NAND driver for ZTE ZX279128S SPIFC with bad-block skipping and write/erase support");
++MODULE_DESCRIPTION("SPI NAND driver for ZTE ZX279128S SPIFC (HYF1GQ4UDACAE, HYF4GQ4UAACBE)");
+
