@@ -1,0 +1,14 @@
+#!/bin/sh
+
+# The LuCI diagnostics defaults come with an unexpanded "%u" placeholder.
+# Replace it with a real host name.
+uci -q get luci.diag >/dev/null || uci -q set luci.diag=diag
+
+for o in ping route dns; do
+	case "$(uci -q get luci.diag.$o)" in
+	""|*%*) uci -q set luci.diag.$o='openwrt.org' ;;
+	esac
+done
+
+uci -q commit luci
+exit 0
