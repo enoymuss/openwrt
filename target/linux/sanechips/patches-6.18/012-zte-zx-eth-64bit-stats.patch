@@ -1,0 +1,44 @@
+net: zte: zx279128-eth: use 64-bit per-cpu stats
+
+netdev->stats.rx_bytes/tx_bytes are unsigned long (32 bit on ARMv7) and
+wrap at 4 GiB. Switch to per-cpu tstats (u64) via dev_get_tstats64.
+
+---
+--- a/drivers/net/ethernet/zte/zx279128-eth.c
++++ b/drivers/net/ethernet/zte/zx279128-eth.c
+@@ -891,8 +891,7 @@
+ 				netif_stop_queue(adapter->ports[p]);
+ 	}
+ 	spin_unlock_bh(&adapter->tx_lock);
+-	netdev->stats.tx_packets++;
+-	netdev->stats.tx_bytes += len;
++	dev_sw_netstats_tx_add(netdev, 1, len);
+ 	dev_kfree_skb_any(skb);
+ 	return NETDEV_TX_OK;
+ }
+@@ -1045,8 +1044,7 @@
+ 				skb->dev = dest_dev;
+ 				skb->protocol = eth_type_trans(skb, dest_dev);
+ 				napi_gro_receive(&adapter->napi, skb);
+-				dest_dev->stats.rx_packets++;
+-				dest_dev->stats.rx_bytes += len;
++				dev_sw_netstats_rx_add(dest_dev, len);
+ 			} else {
+ 				if (skb)
+ 					dev_kfree_skb_any(skb);
+@@ -1913,6 +1911,7 @@
+ 	.ndo_set_mac_address	= eth_mac_addr,
+ 	.ndo_validate_addr	= eth_validate_addr,
+ 	.ndo_setup_tc		= zx_eth_setup_tc,
++	.ndo_get_stats64	= dev_get_tstats64,
+ };
+ 
+ static const struct ethtool_ops zx_ethtool_ops = {
+@@ -2278,6 +2277,7 @@
+ 		eth_hw_addr_set(netdev, port == ZX_WAN_PORT ?
+ 				adapter->wan_addr : adapter->lan_addr);
+ 		netdev->netdev_ops = &zx_netdev_ops;
++		netdev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
+ 		netdev->ethtool_ops = &zx_ethtool_ops;
+ 		netdev->hw_features |= NETIF_F_HW_TC;
+ 		netdev->features |= NETIF_F_HW_TC;
