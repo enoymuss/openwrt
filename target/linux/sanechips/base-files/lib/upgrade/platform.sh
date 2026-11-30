@@ -25,7 +25,7 @@ H3600_HDR_MAGIC="333333336666666699999999cccccccc"
 # h3600_do_upgrade runs in the sysupgrade stage2 ramfs, which only has the
 # tools listed in /lib/upgrade/stage2 (no head, no tr): use dd instead.
 
-h3600_trailer_template() {
+h3600_trailer_template_128() {
 	# The first 512 bytes of the factory slot-0 trailer (V9.0.24P5_HOP,
 	# ZXHN H1600V9), with the length and CRC fields zeroed.  The rest of
 	# the block stays erased.
@@ -45,6 +45,39 @@ h3600_trailer_template() {
 	printf '\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000'
 	printf '\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000'
 	printf '\000\000\160\000\000\000\160\002\000\000\160\002\000\000\160\004\000\000\000\000\002\000\000\000\000\000\000\000\035\314\131\253'
+}
+
+h3600_trailer_template_512() {
+	# The first 512 bytes of the factory slot-0 trailer of the 512 MiB unit
+	# (V9.0.0P14_TR, ZXHN H1600V9), with the fields set at upgrade time
+	# zeroed: 0x34 kernel length, 0x3c kernel CRC32, 0x40 rootfs length,
+	# 0x48 rootfs CRC32, 0xa4 header CRC32 and 0x1fc CRC32 of 0x00..0x1fb.
+	# 0x1f4 (image serial) is set by the caller.
+	printf '\000\000\000\000\000\000\000\000\146\002\000\000\121\000\000\000\126\071\056\060\056\060\120\061\064\137\124\122\000\000\000\000'
+	printf '\000\000\000\000\000\000\000\000\000\000\000\000\001\000\000\000\000\000\220\001\000\000\000\000\064\002\000\000\000\000\000\000'
+	printf '\000\000\000\000\024\002\070\000\000\000\000\000\000\000\320\000\000\000\200\002\000\000\000\000\000\000\000\001\000\000\120\003'
+	printf '\000\000\200\002\000\000\000\000\000\000\000\001\132\130\110\116\040\110\061\066\060\060\126\071\000\000\000\000\000\000\000\000'
+	printf '\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\001\000\000\000'
+	printf '\001\000\000\000\000\000\000\000\062\060\062\063\060\065\063\060\062\061\063\071\064\071\000\000\000\000\000\000\377\377\377\377'
+	printf '\377\377\377\377\000\000\000\040\000\000\001\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000'
+	printf '\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\063\063\063\063\146\146\146\146\231\231\231\231'
+	printf '\314\314\314\314\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000'
+	printf '\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000'
+	printf '\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000'
+	printf '\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000'
+	printf '\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\377\377\377\377\377\377\377\377\377\377\377\377\377\377\377'
+	printf '\377\377\377\377\377\377\377\377\377\377\377\377\377\377\377\377\377\377\377\377\377\377\377\377\377\377\377\377\377\377\377\377'
+	printf '\377\377\377\377\377\377\377\377\377\377\377\377\377\377\377\377\377\377\377\377\377\377\377\377\377\377\377\377\000\000\000\000'
+	printf '\000\000\320\000\000\000\120\003\000\000\120\003\000\000\320\005\000\000\320\000\003\000\000\000\001\000\000\000\000\000\000\000'
+}
+
+h3600_trailer_template() {
+	# $1: erase block size of the trailer partition
+	if [ "$1" = 262144 ]; then
+		h3600_trailer_template_512
+	else
+		h3600_trailer_template_128
+	fi
 }
 
 h3600_crc32() {
@@ -148,7 +181,7 @@ h3600_check_image() {
 
 h3600_do_upgrade() {
 	local tar_file="$1"
-	local kernel root klen flen serial s off gap trailer=/tmp/h3600-trailer.bin
+	local kernel root klen flen serial s off gap ebs trailer=/tmp/h3600-trailer.bin
 
 	kernel=$(h3600_tar_member "$tar_file" kernel)
 	root=$(h3600_tar_member "$tar_file" root)
@@ -156,6 +189,7 @@ h3600_do_upgrade() {
 	# Keep the image serial of the headers on flash.  The stock firmware
 	# gives both slots the same serial when it rewrites slot 0; a lower
 	# one in our trailer would make the bootloader start slot 1 first.
+	ebs=$((0x$(grep '"trailer"' /proc/mtd | awk '{print $3}')))
 	serial=$(h3600_header_serial /dev/mtd"$(find_mtd_index trailer)" 0)
 	gap=$(h3600_gap_headers)
 	for off in $gap; do
@@ -181,12 +215,12 @@ h3600_do_upgrade() {
 	# firmware has rewritten slot 0 it holds stock JFFS2 data there, and a
 	# trailer patched into that is not recognised, so the bootloader keeps
 	# booting the stock firmware.  The erased block supplies the 0xff fill.
-	dd if=/dev/mtd"$(find_mtd_index trailer)" of="$trailer" bs=131072 count=1 2>/dev/null
-	[ "$(wc -c < "$trailer")" = 131072 ] || {
+	dd if=/dev/mtd"$(find_mtd_index trailer)" of="$trailer" bs=$ebs count=1 2>/dev/null
+	[ "$(wc -c < "$trailer")" = "$ebs" ] || {
 		echo "Cannot read trailer"
 		return 1
 	}
-	h3600_trailer_template | h3600_put "$trailer" 0
+	h3600_trailer_template "$ebs" | h3600_put "$trailer" 0
 	h3600_u32le "$serial" | h3600_put "$trailer" $((0x1f4))
 
 	echo "Flashing kernel..."
@@ -217,6 +251,9 @@ h3600_do_upgrade() {
 	h3600_u32le "$flen" | h3600_put "$trailer" $((0x40))
 	tar xf "$tar_file" "$root" -O | h3600_crc32 | h3600_put "$trailer" $((0x48))
 	dd if="$trailer" bs=$((0xa4)) count=1 2>/dev/null | h3600_crc32 | h3600_put "$trailer" $((0xa4))
+	# The 512 MiB unit's header also carries a CRC32 of bytes 0x00..0x1fb
+	[ "$ebs" = 262144 ] && \
+		dd if="$trailer" bs=$((0x1fc)) count=1 2>/dev/null | h3600_crc32 | h3600_put "$trailer" $((0x1fc))
 
 	echo "Sealing trailer..."
 	mtd write "$trailer" trailer || return 1
@@ -228,7 +265,7 @@ platform_check_image() {
 	local board=$(board_name)
 
 	case "$board" in
-	zte,zxhn-h3600)
+	zte,zxhn-h3600|zte,zxhn-h3600-512m)
 		h3600_check_image "$1"
 		return $?
 		;;
@@ -241,7 +278,7 @@ platform_do_upgrade() {
 	local board=$(board_name)
 
 	case "$board" in
-	zte,zxhn-h3600)
+	zte,zxhn-h3600|zte,zxhn-h3600-512m)
 		h3600_do_upgrade "$1"
 		;;
 	*)
