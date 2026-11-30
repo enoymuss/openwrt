@@ -11,6 +11,21 @@ define Build/zte-slot-marker
 	mv $@.new $@
 endef
 
+# cspboot does not read the rootfs from a fixed place.  It starts it right
+# behind the kernel: kernel start + kernel length (marker included) rounded up
+# to a flash block.  The rootfs partition in the DTS (0x1080000 on the 512 MiB
+# unit) assumes a kernel that fills its 0x380000 slot, like the stock one
+# (0x37fdcc).  A smaller kernel moves the bootloader's rootfs start below the
+# partition and the rootfs CRC check fails.  So pad the kernel to a fixed
+# size: $(1) must be above (rootfs offset - 0x40000 - kernel offset) and fit
+# the kernel partition.
+define Build/zte-kernel-pad
+	@[ $$(stat -c%s $@) -le $$(( $(1) )) ] || { \
+		echo "kernel $$(stat -c%s $@) bytes does not fit $(1)"; false; }
+	dd if=$@ of=$@.new bs=$$(( $(1) )) count=1 conv=sync 2>/dev/null
+	mv $@.new $@
+endef
+
 # The initramfs image is started from U-Boot after a TFTP download.  U-Boot
 # leaves its Ethernet running, with its packet buffers at 0x41000000 and its
 # free-buffer list at 0x41800000.  A kernel unpacked at 0x40008000 lands on
@@ -49,5 +64,18 @@ define Device/zte_zxhn-h3600
   IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
 endef
 TARGET_DEVICES += zte_zxhn-h3600
+
+# 512 MiB flash variant (HYF4GQ4UAACBE, 256 KiB blocks, other slot layout)
+define Device/zte_zxhn-h3600-512m
+  DEVICE_MODEL := ZXHN H3600 / H1600 (512 MiB flash)
+  DEVICE_DTS := zx279128s-zte-zxhn-h3600-512m
+  KERNEL := kernel-bin | append-dtb | uImage none | zte-slot-marker | \
+	zte-kernel-pad 0x37f000
+  KERNEL_SIZE := 3584k
+  DEVICE_PACKAGES := kmod-mt7915e kmod-mt7915-firmware kmod-usb3 kmod-usb-dwc3
+  IMAGES := sysupgrade.bin
+  IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
+endef
+TARGET_DEVICES += zte_zxhn-h3600-512m
 
 $(eval $(call BuildImage))
